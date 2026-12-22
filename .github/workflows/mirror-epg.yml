@@ -1,0 +1,102 @@
+name: Mirror EPG Share
+
+# (796) Keeps a copy of EVERY EPG Share guide file (epg_ripper_<NAME>.xml.gz) on this repo's "latest" release, one fixed
+# name per file: share_<NAME>.xml.gz. The app downloads its guides from here, never from EPG Share itself.
+# Every 8 hours, the app's own default EPG update interval (8:23 UTC = just after 3 AM Eastern, when the overnight guide
+# updates are in; then 11:23 AM and 7:23 PM, an hour later in summer): the list of files comes from EPG Share's own index (epg_ripper_ALL_SOURCES1.txt), so a new file is picked up by
+# itself. Each file is checked first (size + last-modified, no download); only a file that changed is downloaded and
+# replaced. A file that disappears from the index keeps its last copy here. The index itself is published as
+# share_index.txt, and share_manifest.json records what each copy is (for the app and for this job's next run).
+# The old small guide (epg.xml.gz, Build guide job) is untouched: devices on 795 and older still read it.
+on:
+  schedule:
+    - cron: '23 0,8,16 * * *'
+  workflow_dispatch:
+  # Runs at once when this job itself is pushed (the first copy of every file).
+  push:
+    branches: [main]
+    paths: ['.github/workflows/mirror-epg.yml']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mirror-epg
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: Make sure the release exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view latest >/dev/null 2>&1 || \
+            gh release create latest --title "Latest guide" --notes "Guide files, refreshed automatically."
+
+      - name: Mirror the changed files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -u
+          BASE="https://epgshare01.online/epgshare01"
+          mkdir -p work && cd work
+          if ! curl -fsSL --retry 3 --retry-delay 10 -o share_index.txt "$BASE/epg_ripper_ALL_SOURCES1.txt"; then
+            echo "::error::Could not read EPG Share's index - nothing changed this run"
+            exit 1
+          fi
+          gh release download latest -p share_manifest.json -O old_manifest.json 2>/dev/null || echo '{}' > old_manifest.json
+          python3 - <<'PY'
+          import json, re, subprocess, sys, time, hashlib, os
+          base = "https://epgshare01.online/epgshare01"
+          names = sorted(set(re.findall(r'^--\s*epg_ripper_([A-Za-z0-9_]+)\s*--', open('share_index.txt', encoding='utf-8', errors='replace').read(), re.M)))
+          if len(names) < 20:
+              print(f"::error::Index lists only {len(names)} files - not trusted, nothing changed"); sys.exit(1)
+          try: old = json.load(open('old_manifest.json'))
+          except Exception: old = {}
+          files = dict(old.get('files', {}))
+          changed, kept, failed = [], 0, []
+          def head(url):
+              r = subprocess.run(['curl', '-fsSIL', '--retry', '2', '--retry-delay', '5', url], capture_output=True, text=True)
+              if r.returncode != 0: return None
+              lm = cl = ''
+              for line in r.stdout.splitlines():
+                  k, _, v = line.partition(':')
+                  if k.strip().lower() == 'last-modified': lm = v.strip()
+                  if k.strip().lower() == 'content-length': cl = v.strip()
+              return lm, cl
+          for n in names:
+              url = f"{base}/epg_ripper_{n}.xml.gz"
+              h = head(url)
+              if h is None:
+                  failed.append(n); continue
+              prev = files.get(n)
+              if prev and prev.get('lastModified') == h[0] and prev.get('length') == h[1] and h[0]:
+                  kept += 1; continue
+              out = f"share_{n}.xml.gz"
+              r = subprocess.run(['curl', '-fsSL', '--retry', '3', '--retry-delay', '10', '-o', out, url])
+              if r.returncode != 0 or os.path.getsize(out) < 100:
+                  failed.append(n); continue
+              with open(out, 'rb') as f:
+                  if f.read(2) != b'\x1f\x8b':
+                      failed.append(n); os.remove(out); continue
+              sha = hashlib.sha256(open(out, 'rb').read()).hexdigest()
+              if prev and prev.get('sha256') == sha:
+                  prev.update({'lastModified': h[0], 'length': h[1]}); os.remove(out); kept += 1; continue
+              u = subprocess.run(['gh', 'release', 'upload', 'latest', out, '--clobber'])
+              os.remove(out)
+              if u.returncode != 0:
+                  failed.append(n); continue
+              files[n] = {'lastModified': h[0], 'length': h[1], 'sha256': sha, 'bytes': int(h[1] or 0), 'updated': int(time.time())}
+              changed.append(n)
+          manifest = {'updated': int(time.time()), 'names': names, 'files': files}
+          json.dump(manifest, open('share_manifest.json', 'w'), indent=1, sort_keys=True)
+          print(f"{len(names)} files in the index: {len(changed)} replaced, {kept} unchanged, {len(failed)} could not be read")
+          if changed: print('  replaced:', ' '.join(changed))
+          if failed: print('::warning::could not read:', ' '.join(failed))
+          PY
+          gh release upload latest share_index.txt share_manifest.json --clobber
